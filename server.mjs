@@ -31,7 +31,7 @@ const csp =
     "default-src 'self'; " +
     "script-src 'self'; " +
     "style-src 'self'; " +
-    "img-src 'self' data:; " +
+    "img-src 'self' data: https://ielrzlrgvczbduskykft.supabase.co; " +
     "connect-src 'self'; " +
     "worker-src 'self'; " +
     "manifest-src 'self'; " +
