@@ -86,21 +86,26 @@ function cookie(req, name) {
         return value;
     }
 }
-
 function putCookie(req, res, name, value, age) {
-    const secure = origin(req).startsWith('https:')
-        ? '; Secure'
-        : '';
+    const secure =
+        origin(req).startsWith('https:') ||
+        req.headers['x-forwarded-proto'] === 'https';
 
-    const s =
-        `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure}`;
+    const cookieValue =
+        `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}` +
+        (secure ? '; Secure' : '');
 
-    res.setHeader(
-        'Set-Cookie',
-        [...(res.getHeader('Set-Cookie') || []), s]
-    );
+    const existing = res.getHeader('Set-Cookie');
+
+    const cookies = existing
+        ? (Array.isArray(existing) ? existing : [existing])
+        : [];
+
+    res.setHeader('Set-Cookie', [
+        ...cookies,
+        cookieValue
+    ]);
 }
-
 
 function origin(req) {
     const isVercel = Boolean(process.env.VERCEL);
@@ -110,7 +115,7 @@ function origin(req) {
         hostname === '127.0.0.1' ||
         hostname === '::1';
 
-    // Check the configured application URL first.
+    // Check configured application URL.
     const configured = process.env.APP_ORIGIN?.trim();
 
     if (configured) {
@@ -118,15 +123,38 @@ function origin(req) {
             const parsed = new URL(configured);
 
             if (
-            ['http:', 'https:'].includes(parsed.protocol) &&
-            !(isVercel && isLocalhost(parsed.hostname))
-        ) {
+                ['http:', 'https:'].includes(parsed.protocol) &&
+                !(isVercel && isLocalhost(parsed.hostname))
+            ) {
                 return parsed.origin;
             }
         } catch {
             console.warn('Invalid APP_ORIGIN configuration.');
         }
     }
+
+    // Determine deployed Vercel URL.
+    if (isVercel) {
+        const host =
+            req.headers['x-forwarded-host'] ||
+            req.headers.host ||
+            process.env.VERCEL_URL;
+
+        if (host) {
+            try {
+                const parsed = new URL(`https://${host}`);
+                return parsed.origin;
+            } catch {
+                console.error('Invalid Vercel hostname.');
+            }
+        }
+
+        return '';
+    }
+
+    // Local development only.
+    return 'http://localhost:3000';
+}
 
     // Automatically determine the deployed Vercel URL.
 if (isVercel) {
@@ -149,7 +177,6 @@ if (isVercel) {
 
     // Local development only.
     return 'http://localhost:3000';
-}
 
 function redirect(res, url) {
     res.statusCode = 302;
