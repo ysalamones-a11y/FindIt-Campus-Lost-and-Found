@@ -670,37 +670,90 @@ export default async function handler(req, res) {
         }
 
         // GOOGLE CALLBACK
-        if (
-            action === 'callback' &&
-            method === 'GET' &&
-            !demo()
-        ) {
-            const code = url.searchParams.get('code');
-            const verifier = cookie(req, 'fi_pkce');
+        
+if (
+    action === 'callback' &&
+    method === 'GET' &&
+    !demo()
+) {
+    const code = url.searchParams.get('code');
+    const oauthError = url.searchParams.get('error');
+    const verifier = cookie(req, 'fi_pkce');
 
-            if (!code || !verifier) {
-                return redirect(res, '/?auth=failed');
+    // Check for Google OAuth errors
+    if (oauthError) {
+        console.error(
+            '[OAuth Callback] Provider error:',
+            oauthError
+        );
+
+        return redirect(res, '/?auth=failed');
+    }
+
+    // Check authorization code
+    if (!code) {
+        console.error(
+            '[OAuth Callback] Missing authorization code.'
+        );
+
+        return redirect(res, '/?auth=failed');
+    }
+
+    // Check PKCE verifier
+    if (!verifier) {
+        console.error(
+            '[OAuth Callback] Missing fi_pkce cookie.'
+        );
+
+        return redirect(res, '/?auth=failed');
+    }
+
+    try {
+        console.log(
+            '[OAuth Callback] Authorization code received.'
+        );
+
+        console.log(
+            '[OAuth Callback] PKCE verifier received.'
+        );
+
+        const s = await auth(
+            '/token?grant_type=pkce',
+            'POST',
+            {
+                auth_code: code,
+                code_verifier: verifier
             }
+        );
 
-            try {
-                const s = await auth(
-                    '/token?grant_type=pkce',
-                    'POST',
-                    {
-                        auth_code: code,
-                        code_verifier: verifier
-                    }
-                );
+        if (!s || !s.access_token || !s.refresh_token) {
+            console.error(
+                '[OAuth Callback] Invalid Supabase token response.'
+            );
 
-                sessionCookies(req, res, s);
-                putCookie(req, res, 'fi_pkce', '', 0);
-
-                return redirect(res, '/');
-
-            } catch {
-                return redirect(res, '/?auth=failed');
-            }
+            return redirect(res, '/?auth=failed');
         }
+
+        sessionCookies(req, res, s);
+
+        putCookie(req, res, 'fi_pkce', '', 0);
+
+        console.log(
+            '[OAuth Callback] Authentication successful.'
+        );
+
+        return redirect(res, '/');
+
+    } catch (err) {
+        console.error(
+            '[OAuth Callback] Token exchange failed:',
+            err?.message || 'Unknown error'
+        );
+
+        return redirect(res, '/?auth=failed');
+    }
+}
+
 
         // LOGOUT
         if (action === 'logout' && method === 'POST') {
