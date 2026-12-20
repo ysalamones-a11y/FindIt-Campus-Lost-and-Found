@@ -1,0 +1,17 @@
+{
+    "name": "findit-campus",
+    "version": "1.0.0",
+    "private": true,
+    "type": "module",
+    "engines": {
+        "node": ">=20"
+    },
+    "scripts": {
+        "start": "node --env-file-if-exists=.env server.mjs",
+        "demo": "node server.mjs --demo",
+        "test": "node --test tests/*.test.mjs"
+    },
+    "dependencies": {
+        "express-rate-limit": "^8.7.6"
+    }
+}

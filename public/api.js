@@ -1,0 +1,3 @@
+export const endpoint=(action,params={})=>'/api/index?'+new URLSearchParams({action,...params});
+export async function api(action,{method='GET',data,params}={}){const r=await fetch(endpoint(action,params),{method,credentials:'same-origin',...(data?{headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})});let j;try{j=await r.json();}catch{throw Object.assign(Error('Server is unavailable.'),{status:r.status});}if(!r.ok)throw Object.assign(Error(j.error||'Request failed.'),{status:r.status});return j;}
+export function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
