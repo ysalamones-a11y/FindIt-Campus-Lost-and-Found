@@ -1,5 +1,9 @@
 
-import { randomUUID, randomBytes, createHash } from 'node:crypto';
+import {
+    randomUUID,
+    randomBytes,
+    createHash
+} from 'node:crypto';
 
 import {
     embed,
@@ -14,7 +18,7 @@ import {
 } from '../lib/demo.mjs';
 
 // ==========================================
-// FINDIT CONFIGURATION
+// CONFIGURATION
 // ==========================================
 
 const demo = () =>
@@ -50,6 +54,9 @@ const safe = i => ({
     category: i.category,
     location: i.location,
     description: i.description,
+    image_url: i.image_url || null,
+    status: i.status || 'active',
+    returned_at: i.returned_at || null,
     created_at: i.created_at,
     ...(typeof i.similarity === 'number'
         ? { similarity: i.similarity }
@@ -82,9 +89,55 @@ function putCookie(req, res, name, value, age) {
     );
 }
 
+
 function origin(req) {
-    return process.env.APP_ORIGIN ||
-        (demo() ? 'http://localhost:3000' : '');
+    const isVercel = Boolean(process.env.VERCEL);
+
+    const isLocalhost = hostname =>
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname === '::1';
+
+    // Check the configured application URL first.
+    const configured = process.env.APP_ORIGIN?.trim();
+
+    if (configured) {
+        try {
+            const parsed = new URL(configured);
+
+            if (
+            ['http:', 'https:'].includes(parsed.protocol) &&
+            !(isVercel && isLocalhost(parsed.hostname))
+        ) {
+                return parsed.origin;
+            }
+        } catch {
+            console.warn('Invalid APP_ORIGIN configuration.');
+        }
+    }
+
+    // Automatically determine the deployed Vercel URL.
+    if (isVercel) {
+        const host =
+            process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+            process.env.VERCEL_URL ||
+            req.headers['x-forwarded-host'] ||
+            req.headers.host;
+
+        if (host) {
+            try {
+                const parsed = new URL(`https://${host}`);
+                return parsed.origin;
+            } catch {
+                console.error('Invalid Vercel hostname.');
+            }
+        }
+
+        return '';
+    }
+
+    // Local development only.
+    return 'http://localhost:3000';
 }
 
 function redirect(res, url) {
@@ -112,34 +165,36 @@ async function body(req) {
             ? req.body
             : JSON.stringify(req.body);
 
-        if (Buffer.byteLength(raw) > 12000) {
-            throw fail(413, 'Request too large');
+        if (Buffer.byteLength(raw) > 3.2 * 1024 * 1024) {
+            throw fail(413, 'Request too large.');
         }
 
         try {
             return JSON.parse(raw);
         } catch {
-            throw fail(400, 'Invalid JSON');
+            throw fail(400, 'Invalid JSON.');
         }
     }
 
-    let chunks = '';
+    let chunks = [];
     let size = 0;
 
     for await (const chunk of req) {
         size += chunk.length;
 
-        if (size > 12000) {
-            throw fail(413, 'Request too large');
+        if (size > 3.2 * 1024 * 1024) {
+            throw fail(413, 'Request too large.');
         }
 
-        chunks += chunk;
+        chunks.push(chunk);
     }
 
     try {
-        return JSON.parse(chunks || '{}');
+        return JSON.parse(
+            Buffer.concat(chunks).toString('utf8') || '{}'
+        );
     } catch {
-        throw fail(400, 'Invalid JSON');
+        throw fail(400, 'Invalid JSON.');
     }
 }
 
@@ -160,18 +215,15 @@ async function remote(
         `${process.env.SUPABASE_URL}${path}`,
         {
             method,
-
             headers: {
                 apikey: key,
                 Authorization: `Bearer ${token}`,
                 'Content-Type': 'application/json'
             },
-
             ...(data === undefined
                 ? {}
                 : { body: JSON.stringify(data) }),
-
-            signal: AbortSignal.timeout(8000)
+            signal: AbortSignal.timeout(15000)
         }
     );
 
@@ -186,10 +238,10 @@ async function remote(
     }
 
     if (!r.ok) {
+        console.error('Supabase request failed:', r.status, t);
+
         throw fail(
-            r.status === 401 || r.status === 403
-                ? 401
-                : 502,
+            r.status === 401 || r.status === 403 ? 401 : 502,
             'Backend request failed.'
         );
     }
@@ -207,11 +259,157 @@ function auth(path, method = 'GET', data, token) {
 }
 
 // ==========================================
+// IMAGE UPLOAD
+// SUPABASE STORAGE
+// ==========================================
+
+async function uploadItemImage(
+    base64,
+    mimeType,
+    ownerId,
+    itemId
+) {
+    const allowed = {
+        'image/jpeg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp'
+    };
+
+    if (!allowed[mimeType]) {
+        throw fail(
+            400,
+            'Only JPG, PNG and WEBP images are allowed.'
+        );
+    }
+
+    if (typeof base64 !== 'string' || !base64) {
+        throw fail(400, 'Invalid image data.');
+    }
+
+    const cleanBase64 = base64.replace(
+        /^data:image\/(jpeg|png|webp);base64,/i,
+        ''
+    );
+
+    if (
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanBase64) ||
+        cleanBase64.length % 4 !== 0
+    ) {
+        throw fail(400, 'Invalid image encoding.');
+    }
+
+    const buffer = Buffer.from(cleanBase64, 'base64');
+
+    if (
+        !buffer.length ||
+        buffer.length > 2 * 1024 * 1024 ||
+        buffer.toString('base64') !== cleanBase64
+    ) {
+        throw fail(
+            400,
+            'Image must be valid and no larger than 2 MB.'
+        );
+    }
+
+    if (
+        !process.env.SUPABASE_URL ||
+        !process.env.SUPABASE_SERVICE_ROLE_KEY
+    ) {
+        throw fail(503, 'Image storage is not configured.');
+    }
+
+    // Check actual file signature.
+    const signatures = {
+        'image/jpeg': buffer.subarray(0, 3).equals(
+            Buffer.from([0xff, 0xd8, 0xff])
+        ),
+        'image/png': buffer.subarray(0, 8).equals(
+            Buffer.from([
+                0x89, 0x50, 0x4e, 0x47,
+                0x0d, 0x0a, 0x1a, 0x0a
+            ])
+        ),
+        'image/webp':
+            buffer.subarray(0, 4).toString() === 'RIFF' &&
+            buffer.subarray(8, 12).toString() === 'WEBP'
+    };
+
+    if (!signatures[mimeType]) {
+        throw fail(400, 'Image content does not match its file type.');
+    }
+
+    const path =
+        `${ownerId}/${itemId}.${allowed[mimeType]}`;
+
+    const response = await fetch(
+        `${process.env.SUPABASE_URL}/storage/v1/object/item-images/${path}`,
+        {
+            method: 'POST',
+            headers: {
+                apikey: process.env.SUPABASE_SERVICE_ROLE_KEY,
+                Authorization:
+                    `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
+                'Content-Type': mimeType,
+                'x-upsert': 'false'
+            },
+            body: buffer,
+            signal: AbortSignal.timeout(15000)
+        }
+    );
+
+    if (!response.ok) {
+        console.error(
+            'Image upload failed:',
+            response.status,
+            await response.text()
+        );
+
+        throw fail(502, 'Unable to upload item image.');
+    }
+
+    return {
+        path,
+        url:
+            `${process.env.SUPABASE_URL}/storage/v1/object/public/item-images/${path}`
+    };
+}
+
+// Delete an uploaded image if item creation fails.
+async function deleteItemImage(path) {
+    if (!path) return;
+
+    try {
+        await fetch(
+            `${process.env.SUPABASE_URL}/storage/v1/object/item-images`,
+            {
+                method: 'DELETE',
+                headers: {
+                    apikey: process.env.SUPABASE_SERVICE_ROLE_KEY,
+                    Authorization:
+                        `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ prefixes: [path] })
+            }
+        );
+    } catch (error) {
+        console.error('Image cleanup failed:', error.message);
+    }
+}
+
+// ==========================================
 // AUTHENTICATION
 // ==========================================
 
 function sessionCookies(req, res, s) {
-    putCookie(req, res, 'fi_access', s.access_token, s.expires_in || 3600);
+    putCookie(
+        req,
+        res,
+        'fi_access',
+        s.access_token,
+        s.expires_in || 3600
+    );
+
     putCookie(req, res, 'fi_refresh', s.refresh_token, 604800);
 }
 
@@ -252,8 +450,8 @@ async function user(req, res) {
             );
 
             sessionCookies(req, res, s);
-
             return profile(s.user);
+
         } catch (e) {
             if (e.status !== 401 && e.status !== 502) {
                 throw e;
@@ -279,7 +477,7 @@ async function requireUser(req, res) {
 // ==========================================
 
 const fields =
-    'id,type,title,category,location,description,created_at';
+    'id,type,title,category,location,description,image_url,status,returned_at,created_at';
 
 const db = (path, opts) =>
     remote('/rest/v1/' + path, opts);
@@ -300,7 +498,7 @@ function validate(b, u) {
     if (
         !b ||
         typeof b !== 'object' ||
-        !uuid.test(b.id) ||
+        !uuid.test(b.id || '') ||
         b.owner_id !== u.id
     ) {
         throw fail(400, 'Invalid post or account mismatch.');
@@ -339,6 +537,11 @@ function validate(b, u) {
         );
     }
 
+    if (b.image_base64) {
+        item.image_base64 = b.image_base64;
+        item.image_type = b.image_type;
+    }
+
     return {
         ...item,
         type: b.type,
@@ -347,7 +550,7 @@ function validate(b, u) {
 }
 
 // ==========================================
-// CLOUDFLARE EMBEDDING HELPER
+// CLOUDFLARE EMBEDDING
 // ==========================================
 
 async function generateEmbedding(text) {
@@ -355,7 +558,6 @@ async function generateEmbedding(text) {
         console.warn(
             'Cloudflare is not configured. Using keyword search.'
         );
-
         return null;
     }
 
@@ -367,10 +569,6 @@ async function generateEmbedding(text) {
             vector.length !== 768 ||
             !vector.every(Number.isFinite)
         ) {
-            console.warn(
-                'Cloudflare did not return a valid 768-dimensional embedding.'
-            );
-
             return null;
         }
 
@@ -395,8 +593,6 @@ export default async function handler(req, res) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     try {
-
-        // Check Supabase configuration
         if (
             !demo() &&
             (
@@ -413,13 +609,11 @@ export default async function handler(req, res) {
         }
 
         const url = new URL(req.url, 'http://localhost');
-
         const action =
             url.searchParams.get('action') || 'items';
-
         const method = req.method;
 
-        if (!['GET', 'POST', 'DELETE'].includes(method)) {
+        if (!['GET', 'POST', 'DELETE', 'PATCH'].includes(method)) {
             throw fail(405, 'Method not allowed.');
         }
 
@@ -430,10 +624,7 @@ export default async function handler(req, res) {
             throw fail(403, 'Origin not allowed.');
         }
 
-        // ==================================
         // SESSION
-        // ==================================
-
         if (action === 'session' && method === 'GET') {
             return json(res, 200, {
                 user: await user(req, res),
@@ -441,10 +632,7 @@ export default async function handler(req, res) {
             });
         }
 
-        // ==================================
         // GOOGLE LOGIN
-        // ==================================
-
         if (action === 'login' && method === 'GET') {
             if (demo()) {
                 putCookie(
@@ -458,7 +646,8 @@ export default async function handler(req, res) {
                 return redirect(res, '/');
             }
 
-            const verifier = randomBytes(48).toString('base64url');
+            const verifier =
+                randomBytes(48).toString('base64url');
 
             const challenge = createHash('sha256')
                 .update(verifier)
@@ -480,10 +669,7 @@ export default async function handler(req, res) {
             );
         }
 
-        // ==================================
         // GOOGLE CALLBACK
-        // ==================================
-
         if (
             action === 'callback' &&
             method === 'GET' &&
@@ -516,10 +702,7 @@ export default async function handler(req, res) {
             }
         }
 
-        // ==================================
         // LOGOUT
-        // ==================================
-
         if (action === 'logout' && method === 'POST') {
             if (!demo() && cookie(req, 'fi_access')) {
                 try {
@@ -530,7 +713,7 @@ export default async function handler(req, res) {
                         cookie(req, 'fi_access')
                     );
                 } catch {
-                    // Continue clearing local session cookies.
+                    // Continue clearing local session.
                 }
             }
 
@@ -546,20 +729,14 @@ export default async function handler(req, res) {
             return json(res, 200, { ok: true });
         }
 
-        // ==================================
-        // GET ALL ITEMS
-        // ==================================
-
+        // GET ITEMS
         if (action === 'items' && method === 'GET') {
             return json(res, 200, {
                 items: (await list()).map(safe)
             });
         }
 
-        // ==================================
         // GET MY POSTS
-        // ==================================
-
         if (action === 'mine' && method === 'GET') {
             const u = await requireUser(req, res);
 
@@ -574,10 +751,7 @@ export default async function handler(req, res) {
             });
         }
 
-        // ==================================
-        // VIEW ITEM CONTACT
-        // ==================================
-
+        // VIEW CONTACT
         if (action === 'contact' && method === 'GET') {
             await requireUser(req, res);
 
@@ -604,13 +778,8 @@ export default async function handler(req, res) {
             });
         }
 
-        // ==================================
-        // AI SIMILAR ITEM SEARCH
-        // CLOUDFLARE + SUPABASE
-        // ==================================
-
+        // AI SEARCH
         if (action === 'search' && method === 'GET') {
-
             const q = (
                 url.searchParams.get('q') || ''
             ).trim();
@@ -629,9 +798,7 @@ export default async function handler(req, res) {
             let found = [];
             let mode = 'keyword';
 
-            // DEMO VECTOR SEARCH
             if (demo()) {
-
                 const vector = await embed(q, true);
 
                 if (vector) {
@@ -648,10 +815,7 @@ export default async function handler(req, res) {
                         mode = 'demo-vector';
                     }
                 }
-
             } else {
-
-                // CLOUDFLARE SEMANTIC SEARCH
                 const vector = await generateEmbedding(q);
 
                 if (vector) {
@@ -660,7 +824,6 @@ export default async function handler(req, res) {
                             'rpc/match_items',
                             {
                                 method: 'POST',
-
                                 data: {
                                     query_embedding: vector,
                                     filter_type: type
@@ -671,19 +834,15 @@ export default async function handler(req, res) {
                         if (found.length) {
                             mode = 'semantic';
                         }
-
                     } catch (error) {
                         console.error(
-                            'Supabase semantic search failed:',
+                            'Semantic search failed:',
                             error.message
                         );
-
-                        found = [];
                     }
                 }
             }
 
-            // KEYWORD FALLBACK
             if (!found.length) {
                 const items = await list();
 
@@ -699,25 +858,62 @@ export default async function handler(req, res) {
                 mode = 'keyword';
             }
 
+            // Fetch complete records for semantic results,
+            // including image and returned status fields.
+            if (!demo() && mode === 'semantic' && found.length) {
+                const ids = found.map(i => i.id);
+
+                const complete = await db(
+                    `items?select=${fields}&id=in.(${ids.join(',')})`
+                );
+
+                const byId = new Map(
+                    complete.map(i => [i.id, i])
+                );
+
+                found = found.map(i => ({
+                    ...(byId.get(i.id) || i),
+                    similarity: i.similarity
+                }));
+            }
+
             return json(res, 200, {
                 items: found.map(safe),
                 mode
             });
         }
 
-        // ==================================
-        // CREATE LOST OR FOUND ITEM
-        // ==================================
-
+        // CREATE ITEM
         if (action === 'items' && method === 'POST') {
-
             const u = await requireUser(req, res);
-
-            const item = validate(await body(req), u);
+            const payload = await body(req);
+            const item = validate(payload, u);
 
             let result;
+            let uploaded = null;
 
             if (demo()) {
+                if (item.image_base64) {
+                    const clean = item.image_base64.replace(
+                        /^data:image\/(jpeg|png|webp);base64,/i,
+                        ''
+                    );
+
+                    const buffer = Buffer.from(clean, 'base64');
+
+                    if (
+                        buffer.length > 2 * 1024 * 1024 ||
+                        !buffer.length
+                    ) {
+                        throw fail(400, 'Invalid image size.');
+                    }
+
+                    item.image_url =
+                        `data:${item.image_type};base64,${clean}`;
+                }
+
+                item.status = 'active';
+                item.returned_at = null;
 
                 item.embedding = await embed(
                     embeddingText(item),
@@ -727,57 +923,64 @@ export default async function handler(req, res) {
                 result = demoInsert(item);
 
             } else {
+                if (item.image_base64) {
+                    uploaded = await uploadItemImage(
+                        item.image_base64,
+                        item.image_type,
+                        u.id,
+                        item.id
+                    );
+                }
 
-                // SAVE ITEM FIRST
-                result = await db(
-                    'rpc/create_item',
-                    {
-                        method: 'POST',
-
-                        data: {
-                            p_id: item.id,
-                            p_owner: item.owner_id,
-                            p_type: item.type,
-                            p_title: item.title,
-                            p_category: item.category,
-                            p_location: item.location,
-                            p_description: item.description,
-                            p_contact: item.contact
+                try {
+                    result = await db(
+                        'rpc/create_item',
+                        {
+                            method: 'POST',
+                            data: {
+                                p_id: item.id,
+                                p_owner: item.owner_id,
+                                p_type: item.type,
+                                p_title: item.title,
+                                p_category: item.category,
+                                p_location: item.location,
+                                p_description: item.description,
+                                p_contact: item.contact
+                            }
                         }
-                    }
-                );
-
-                // GENERATE CLOUDFLARE EMBEDDING
-                // AND UPDATE THE SAVED DATABASE ITEM
-
-                if (
-                    result === 'created' &&
-                    cloudflareConfigured()
-                ) {
-                    const vector = await generateEmbedding(
-                        embeddingText(item)
                     );
 
-                    if (vector) {
-                        try {
-                            await db(
-                                `items?id=eq.${item.id}&owner_id=eq.${u.id}`,
-                                {
-                                    method: 'PATCH',
+                    if (result === 'created') {
+                        const updates = {
+                            status: 'active'
+                        };
 
-                                    data: {
-                                        embedding: vector
-                                    }
-                                }
-                            );
-
-                        } catch (error) {
-                            console.error(
-                                'Failed to save item embedding:',
-                                error.message
-                            );
+                        if (uploaded) {
+                            updates.image_url = uploaded.url;
                         }
+
+                        const vector = await generateEmbedding(
+                            embeddingText(item)
+                        );
+
+                        if (vector) {
+                            updates.embedding = vector;
+                        }
+
+                        await db(
+                            `items?id=eq.${item.id}&owner_id=eq.${u.id}`,
+                            {
+                                method: 'PATCH',
+                                data: updates
+                            }
+                        );
                     }
+                } catch (error) {
+                    if (uploaded) {
+                        await deleteItemImage(uploaded.path);
+                    }
+
+                    throw error;
                 }
             }
 
@@ -795,30 +998,89 @@ export default async function handler(req, res) {
             }
 
             if (!['created', 'duplicate'].includes(result)) {
-                throw fail(
-                    502,
-                    'Unexpected database result.'
-                );
+                throw fail(502, 'Unexpected database result.');
             }
+
+            delete item.image_base64;
+            delete item.image_type;
 
             return json(
                 res,
                 result === 'created' ? 201 : 200,
                 {
                     id: item.id,
-                    status: result
+                    status: result,
+                    image_url: uploaded?.url || item.image_url || null
                 }
             );
         }
 
-        // ==================================
-        // DELETE ITEM
-        // ==================================
-
-        if (action === 'items' && method === 'DELETE') {
-
+        // MARK ITEM AS RETURNED
+        if (action === 'items' && method === 'PATCH') {
             const u = await requireUser(req, res);
+            const b = await body(req);
 
+            if (
+                !b ||
+                !uuid.test(b.id || '') ||
+                b.status !== 'returned'
+            ) {
+                throw fail(400, 'Invalid item status update.');
+            }
+
+            const returnedAt = new Date().toISOString();
+
+            if (demo()) {
+                const item = rows.find(
+                    i =>
+                        i.id === b.id &&
+                        i.owner_id === u.id
+                );
+
+                if (!item) {
+                    throw fail(404, 'Your post was not found.');
+                }
+
+                item.status = 'returned';
+                item.returned_at = returnedAt;
+
+            } else {
+                const check = await db(
+                    `items?select=id,status&id=eq.${b.id}&owner_id=eq.${u.id}`
+                );
+
+                if (!check.length) {
+                    throw fail(404, 'Your post was not found.');
+                }
+
+                if (check[0].status === 'returned') {
+                    return json(res, 200, {
+                        ok: true,
+                        status: 'returned'
+                    });
+                }
+
+                await db(
+                    `items?id=eq.${b.id}&owner_id=eq.${u.id}`,
+                    {
+                        method: 'PATCH',
+                        data: {
+                            status: 'returned',
+                            returned_at: returnedAt
+                        }
+                    }
+                );
+            }
+
+            return json(res, 200, {
+                ok: true,
+                status: 'returned'
+            });
+        }
+
+        // DELETE ITEM
+        if (action === 'items' && method === 'DELETE') {
+            const u = await requireUser(req, res);
             const id = url.searchParams.get('id');
 
             if (!uuid.test(id || '')) {
@@ -826,7 +1088,6 @@ export default async function handler(req, res) {
             }
 
             if (demo()) {
-
                 const i = rows.findIndex(
                     item =>
                         item.id === id &&
@@ -834,21 +1095,16 @@ export default async function handler(req, res) {
                 );
 
                 if (i < 0) {
-                    throw fail(
-                        404,
-                        'Your post was not found.'
-                    );
+                    throw fail(404, 'Your post was not found.');
                 }
 
                 rows.splice(i, 1);
 
             } else {
-
                 const result = await db(
                     'rpc/delete_item',
                     {
                         method: 'POST',
-
                         data: {
                             p_id: id,
                             p_owner: u.id
@@ -857,10 +1113,7 @@ export default async function handler(req, res) {
                 );
 
                 if (!result) {
-                    throw fail(
-                        404,
-                        'Your post was not found.'
-                    );
+                    throw fail(404, 'Your post was not found.');
                 }
             }
 
@@ -869,16 +1122,11 @@ export default async function handler(req, res) {
             });
         }
 
-        // ==================================
-        // UNKNOWN ENDPOINT
-        // ==================================
-
         throw fail(404, 'Endpoint not found.');
 
     } catch (e) {
-
         if (!e.status) {
-            console.error(e.message);
+            console.error('FindIt API error:', e);
         }
 
         return json(
