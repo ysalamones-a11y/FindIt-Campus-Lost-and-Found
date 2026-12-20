@@ -1,6 +1,11 @@
 
 import { api, el } from '../api.js';
 
+// ==========================================
+// FINDIT - CAMPUS LOST AND FOUND
+// Browse, Image Display, AI Semantic Search
+// ==========================================
+
 const icons = {
   'Accessories': '☂',
   'Water bottles': '◉',
@@ -15,7 +20,7 @@ const icons = {
 export async function mount(root, ctx) {
 
   // ==========================================
-  // BROWSE ITEMS INTERFACE
+  // BROWSE INTERFACE
   // ==========================================
 
   root.innerHTML = `
@@ -76,24 +81,15 @@ export async function mount(root, ctx) {
         All Items
       </button>
 
-      <button
-        data-tab="lost"
-        aria-pressed="false"
-      >
+      <button data-tab="lost" aria-pressed="false">
         Lost Items
       </button>
 
-      <button
-        data-tab="found"
-        aria-pressed="false"
-      >
+      <button data-tab="found" aria-pressed="false">
         Found Items
       </button>
 
-      <button
-        data-tab="returned"
-        aria-pressed="false"
-      >
+      <button data-tab="returned" aria-pressed="false">
         Returned Items
       </button>
     </div>
@@ -120,6 +116,7 @@ export async function mount(root, ctx) {
   const input = root.querySelector('#search');
   const clearButton = root.querySelector('#clearSearch');
   const searchForm = root.querySelector('form');
+
   const searchButton = searchForm.querySelector(
     'button[type="submit"]'
   );
@@ -130,10 +127,9 @@ export async function mount(root, ctx) {
 
   let items = [];
   let mine = new Set();
-
   let filter = 'all';
   let serial = 0;
-  let searching = false;
+  let loading = false;
 
   // ==========================================
   // HELPER FUNCTIONS
@@ -147,7 +143,18 @@ export async function mount(root, ctx) {
   }
 
   function getImage(item) {
-    return item.image_url || item.imageUrl || '';
+    const value = item.image_url || item.imageUrl || '';
+
+    try {
+      const url = new URL(value);
+
+      return url.protocol === 'https:'
+        ? url.href
+        : '';
+
+    } catch {
+      return '';
+    }
   }
 
   function formatDate(value) {
@@ -172,7 +179,6 @@ export async function mount(root, ctx) {
 
   function updateTabs() {
     root.querySelectorAll('[data-tab]').forEach(button => {
-
       const active = button.dataset.tab === filter;
 
       button.classList.toggle('active', active);
@@ -189,19 +195,27 @@ export async function mount(root, ctx) {
   // ==========================================
 
   function showEmptyState() {
-
     let message = 'No items found.';
 
-    if (filter === 'returned') {
-      message = 'No returned items have been recorded yet.';
-    } else if (input.value.trim()) {
-      message = 'No similar items found. Try different keywords.';
+    if (input.value.trim()) {
+      message =
+        'No similar items found. Try different keywords.';
+
+    } else if (filter === 'returned') {
+      message =
+        'No returned items have been recorded yet.';
+
     } else if (filter === 'lost') {
-      message = 'No lost items have been reported yet.';
+      message =
+        'No lost items have been reported yet.';
+
     } else if (filter === 'found') {
-      message = 'No found items have been reported yet.';
+      message =
+        'No found items have been reported yet.';
+
     } else {
-      message = 'No items have been reported yet.';
+      message =
+        'No items have been reported yet.';
     }
 
     list.replaceChildren(
@@ -214,7 +228,6 @@ export async function mount(root, ctx) {
   // ==========================================
 
   function draw(rows) {
-
     list.replaceChildren();
 
     if (!rows.length) {
@@ -223,27 +236,46 @@ export async function mount(root, ctx) {
     }
 
     for (const item of rows) {
-
       const card = el('article', undefined, 'item');
 
-      // ----------------------------------------
-      // IMAGE
-      // ----------------------------------------
+      // ======================================
+      // SUPABASE IMAGE DISPLAY
+      // ======================================
 
-      const imageBox = el('div', undefined, 'item-image');
+      const imageBox = el(
+        'div',
+        undefined,
+        'item-image'
+      );
 
       const imageUrl = getImage(item);
 
+      imageBox.style.position = 'relative';
+      imageBox.style.width = '100%';
+
       if (imageUrl) {
+        imageBox.style.minHeight = '180px';
+        imageBox.style.height = 'auto';
 
         const image = document.createElement('img');
 
-        image.src = imageUrl;
         image.alt = `Photo of ${item.title || 'campus item'}`;
         image.loading = 'lazy';
+        image.decoding = 'async';
+
+        Object.assign(image.style, {
+          display: 'block',
+          width: '100%',
+          height: '200px',
+          maxWidth: '100%',
+          objectFit: 'contain',
+          borderRadius: '10px',
+          background: '#f3f6f4'
+        });
+
+        // Display placeholder if image fails.
 
         image.addEventListener('error', () => {
-
           image.remove();
 
           imageBox.append(
@@ -253,13 +285,12 @@ export async function mount(root, ctx) {
               'image-placeholder'
             )
           );
-
         }, { once: true });
 
         imageBox.append(image);
+        image.src = imageUrl;
 
       } else {
-
         imageBox.append(
           el(
             'span',
@@ -269,9 +300,9 @@ export async function mount(root, ctx) {
         );
       }
 
-      // ----------------------------------------
-      // STATUS BADGE
-      // ----------------------------------------
+      // ======================================
+      // ITEM STATUS
+      // ======================================
 
       const returnedItem = isReturned(item);
 
@@ -288,9 +319,9 @@ export async function mount(root, ctx) {
       imageBox.append(badge);
       card.append(imageBox);
 
-      // ----------------------------------------
+      // ======================================
       // ITEM DETAILS
-      // ----------------------------------------
+      // ======================================
 
       card.append(
         el('h3', item.title || 'Untitled item')
@@ -320,12 +351,11 @@ export async function mount(root, ctx) {
         )
       );
 
-      // ----------------------------------------
+      // ======================================
       // RETURNED DATE
-      // ----------------------------------------
+      // ======================================
 
       if (returnedItem) {
-
         card.append(
           el(
             'div',
@@ -335,12 +365,11 @@ export async function mount(root, ctx) {
         );
       }
 
-      // ----------------------------------------
-      // SIMILARITY SCORE
-      // ----------------------------------------
+      // ======================================
+      // AI MATCH SCORE
+      // ======================================
 
-      if (typeof item.similarity === 'number') {
-
+      if (Number.isFinite(item.similarity)) {
         const score = Math.max(
           0,
           Math.min(
@@ -358,9 +387,9 @@ export async function mount(root, ctx) {
         );
       }
 
-      // ========================================
+      // ======================================
       // ACTION BUTTONS
-      // ========================================
+      // ======================================
 
       const actions = el(
         'div',
@@ -368,12 +397,11 @@ export async function mount(root, ctx) {
         'itemactions'
       );
 
-      // ----------------------------------------
+      // ======================================
       // VIEW CONTACT
-      // ----------------------------------------
+      // ======================================
 
       if (!returnedItem) {
-
         const contact = el(
           'button',
           'View Contact',
@@ -383,9 +411,7 @@ export async function mount(root, ctx) {
         contact.type = 'button';
 
         contact.addEventListener('click', async () => {
-
           if (!ctx.user) {
-
             ctx.notice(
               'Sign in to view shared contact details.',
               true
@@ -397,7 +423,6 @@ export async function mount(root, ctx) {
           contact.disabled = true;
 
           try {
-
             const result = await api('contact', {
               params: {
                 id: item.id
@@ -415,11 +440,9 @@ export async function mount(root, ctx) {
             );
 
           } catch (error) {
-
             ctx.notice(error.message, true);
 
           } finally {
-
             contact.disabled = false;
           }
         });
@@ -427,15 +450,11 @@ export async function mount(root, ctx) {
         actions.append(contact);
       }
 
-      // ----------------------------------------
+      // ======================================
       // MARK AS RETURNED
-      // ----------------------------------------
+      // ======================================
 
-      if (
-        mine.has(item.id) &&
-        !returnedItem
-      ) {
-
+      if (mine.has(item.id) && !returnedItem) {
         const returned = el(
           'button',
           'Mark as Returned',
@@ -445,7 +464,6 @@ export async function mount(root, ctx) {
         returned.type = 'button';
 
         returned.addEventListener('click', async () => {
-
           if (!confirm(
             'Confirm that this item has been successfully returned to its owner?'
           )) {
@@ -455,7 +473,6 @@ export async function mount(root, ctx) {
           returned.disabled = true;
 
           try {
-
             await api('items', {
               method: 'PATCH',
               data: {
@@ -471,7 +488,6 @@ export async function mount(root, ctx) {
             await refresh();
 
           } catch (error) {
-
             ctx.notice(
               error.message ||
               'Unable to update item status. Please try again.',
@@ -485,12 +501,11 @@ export async function mount(root, ctx) {
         actions.append(returned);
       }
 
-      // ----------------------------------------
+      // ======================================
       // DELETE MY POST
-      // ----------------------------------------
+      // ======================================
 
       if (mine.has(item.id)) {
-
         const del = el(
           'button',
           'Delete My Post',
@@ -500,7 +515,6 @@ export async function mount(root, ctx) {
         del.type = 'button';
 
         del.addEventListener('click', async () => {
-
           if (!confirm(
             'Permanently delete this post? This action cannot be undone.'
           )) {
@@ -510,7 +524,6 @@ export async function mount(root, ctx) {
           del.disabled = true;
 
           try {
-
             await api('items', {
               method: 'DELETE',
               params: {
@@ -523,9 +536,7 @@ export async function mount(root, ctx) {
             await refresh();
 
           } catch (error) {
-
             ctx.notice(error.message, true);
-
             del.disabled = false;
           }
         });
@@ -543,9 +554,7 @@ export async function mount(root, ctx) {
   // ==========================================
 
   function filteredItems(rows) {
-
     return rows.filter(item => {
-
       const returnedItem = isReturned(item);
 
       if (filter === 'returned') {
@@ -569,7 +578,6 @@ export async function mount(root, ctx) {
   // ==========================================
 
   function browse() {
-
     const rows = filteredItems(items);
 
     const filterName = {
@@ -588,17 +596,18 @@ export async function mount(root, ctx) {
   }
 
   // ==========================================
-  // LOAD ITEMS
+  // LOAD ITEMS FROM API
   // ==========================================
 
   async function load() {
-
     const id = ++serial;
+
+    loading = true;
+    searchButton.disabled = true;
 
     label.textContent = 'Loading campus items...';
 
     try {
-
       const result = await api('items');
 
       if (id !== serial) return;
@@ -607,10 +616,10 @@ export async function mount(root, ctx) {
         ? result.items
         : [];
 
+      // Load ownership information.
+
       if (ctx.user && navigator.onLine) {
-
         try {
-
           const result = await api('mine');
 
           if (id !== serial) return;
@@ -618,12 +627,10 @@ export async function mount(root, ctx) {
           mine = new Set(result.ids || []);
 
         } catch {
-
           // Keep existing ownership information.
         }
 
       } else if (!ctx.user) {
-
         mine = new Set();
       }
 
@@ -632,18 +639,26 @@ export async function mount(root, ctx) {
       }
 
     } catch (error) {
-
       if (id !== serial) return;
 
-      label.textContent = 'Unable to load campus items.';
+      label.textContent =
+        'Unable to load campus items.';
 
       list.replaceChildren(
         el(
           'p',
-          error.message || 'Please check your connection and try again.',
+          error.message ||
+          'Please check your connection and try again.',
           'empty'
         )
       );
+
+    } finally {
+      loading = false;
+
+      if (id === serial) {
+        searchButton.disabled = false;
+      }
     }
   }
 
@@ -652,10 +667,7 @@ export async function mount(root, ctx) {
   // ==========================================
 
   async function refresh() {
-
     const query = input.value.trim();
-
-    searching = false;
 
     await load();
 
@@ -669,15 +681,12 @@ export async function mount(root, ctx) {
   // ==========================================
 
   async function search() {
+    if (loading) return;
 
     const query = input.value.trim();
 
     if (!query) {
-
-      searching = false;
-
       serial++;
-
       searchButton.disabled = false;
 
       return browse();
@@ -685,18 +694,19 @@ export async function mount(root, ctx) {
 
     const id = ++serial;
 
-    searching = true;
-
     searchButton.disabled = true;
 
     label.textContent = 'Finding similar items...';
 
     list.replaceChildren(
-      el('p', 'Searching for related campus items...', 'empty')
+      el(
+        'p',
+        'Searching for related campus items...',
+        'empty'
+      )
     );
 
     try {
-
       const type =
         filter === 'lost' || filter === 'found'
           ? filter
@@ -717,6 +727,8 @@ export async function mount(root, ctx) {
           : []
       );
 
+      // Identify the actual matching method.
+
       const mode =
         result.mode === 'semantic'
           ? 'AI semantic matching'
@@ -730,10 +742,11 @@ export async function mount(root, ctx) {
       draw(rows);
 
     } catch (error) {
-
       if (id !== serial) return;
 
+      // ======================================
       // LOCAL KEYWORD FALLBACK
+      // ======================================
 
       const words = query
         .toLowerCase()
@@ -742,13 +755,16 @@ export async function mount(root, ctx) {
 
       const rows = filteredItems(items)
         .map(item => {
-
           const text =
-            `${item.title || ''} ${item.description || ''} ${item.category || ''} ${item.location || ''}`
-              .toLowerCase();
+            `${item.title || ''} ` +
+            `${item.description || ''} ` +
+            `${item.category || ''} ` +
+            `${item.location || ''}`;
+
+          const normalized = text.toLowerCase();
 
           const matches = words.filter(word =>
-            text.includes(word)
+            normalized.includes(word)
           ).length;
 
           return {
@@ -766,11 +782,8 @@ export async function mount(root, ctx) {
       draw(rows);
 
     } finally {
-
       if (id === serial) {
-
         searchButton.disabled = false;
-
         updateClearButton();
       }
     }
@@ -781,9 +794,7 @@ export async function mount(root, ctx) {
   // ==========================================
 
   searchForm.addEventListener('submit', event => {
-
     event.preventDefault();
-
     search();
   });
 
@@ -792,10 +803,12 @@ export async function mount(root, ctx) {
   // ==========================================
 
   clearButton.addEventListener('click', () => {
-
     input.value = '';
 
-    searching = false;
+    if (loading) {
+      updateClearButton();
+      return;
+    }
 
     serial++;
 
@@ -808,29 +821,29 @@ export async function mount(root, ctx) {
     input.focus();
   });
 
-  input.addEventListener('input', updateClearButton);
+  input.addEventListener(
+    'input',
+    updateClearButton
+  );
 
   // ==========================================
-  // TAB EVENTS
+  // ITEM FILTER EVENTS
   // ==========================================
 
   root.querySelectorAll('[data-tab]').forEach(button => {
-
     button.addEventListener('click', () => {
-
       filter = button.dataset.tab;
 
       updateTabs();
 
-      if (input.value.trim()) {
+      if (loading) return;
 
+      if (input.value.trim()) {
         search();
 
       } else {
-
         serial++;
-
-        searching = false;
+        searchButton.disabled = false;
 
         browse();
       }
