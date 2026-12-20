@@ -67,12 +67,24 @@ const safe = i => ({
 // COOKIE AND RESPONSE HELPERS
 // ==========================================
 
+
 function cookie(req, name) {
-    return (req.headers.cookie || '')
-        .split(';')
+    const cookies = (req.headers.cookie || '')
+        .split(';');
+
+    const entry = cookies
         .map(s => s.trim())
-        .find(s => s.startsWith(name + '='))
-        ?.slice(name.length + 1) || '';
+        .find(s => s.startsWith(name + '='));
+
+    if (!entry) return '';
+
+    const value = entry.slice(name.length + 1);
+
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
 }
 
 function putCookie(req, res, name, value, age) {
@@ -117,22 +129,21 @@ function origin(req) {
     }
 
     // Automatically determine the deployed Vercel URL.
-    if (isVercel) {
-        const host =
-            process.env.VERCEL_PROJECT_PRODUCTION_URL ||
-            process.env.VERCEL_URL ||
-            req.headers['x-forwarded-host'] ||
-            req.headers.host;
+if (isVercel) {
+    const host =
+        req.headers['x-forwarded-host'] ||
+        req.headers.host ||
+        process.env.VERCEL_URL;
 
-        if (host) {
-            try {
-                const parsed = new URL(`https://${host}`);
-                return parsed.origin;
-            } catch {
-                console.error('Invalid Vercel hostname.');
-            }
+    if (host) {
+        try {
+            const parsed = new URL(`https://${host}`);
+            return parsed.origin;
+        } catch {
+            console.error('Invalid Vercel hostname.');
         }
-
+    }
+}
         return '';
     }
 
