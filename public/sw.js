@@ -8,7 +8,7 @@
 
 importScripts('/queue.js');
 
-const CACHE = 'findit-v2';
+const CACHE = 'findit-v3';
 
 const STATIC = [
     '/',

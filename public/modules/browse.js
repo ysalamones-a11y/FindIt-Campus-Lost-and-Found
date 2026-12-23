@@ -680,6 +680,61 @@ export async function mount(root, ctx) {
   // AI SEMANTIC SEARCH
   // ==========================================
 
+   // ==========================================
+  // OFFLINE KEYWORD SEARCH
+  // ==========================================
+
+  function offlineSearch(query) {
+    const words = [...new Set(
+      query.toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+    )];
+
+    const rows = filteredItems(items)
+      .map(item => {
+        const status = isReturned(item)
+          ? 'returned'
+          : item.type || '';
+
+        const text = [
+          item.title,
+          item.description,
+          item.category,
+          item.location,
+          status
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+
+        const matches = words.filter(word =>
+          text.includes(word)
+        ).length;
+
+        return {
+          ...item,
+          similarity: undefined,
+          keywordScore: matches / words.length
+        };
+      })
+      .filter(item => item.keywordScore > 0)
+      .sort((a, b) =>
+        b.keywordScore - a.keywordScore
+      );
+
+    label.textContent =
+      `${rows.length} matching ` +
+      `${rows.length === 1 ? 'item' : 'items'} · ` +
+      `Saved-list keyword search (AI unavailable)`;
+
+    draw(rows);
+  }
+
+  // ==========================================
+  // ONLINE AI AND OFFLINE SEARCH
+  // ==========================================
+
   async function search() {
     if (loading) return;
 
@@ -688,7 +743,6 @@ export async function mount(root, ctx) {
     if (!query) {
       serial++;
       searchButton.disabled = false;
-
       return browse();
     }
 
@@ -696,17 +750,28 @@ export async function mount(root, ctx) {
 
     searchButton.disabled = true;
 
-    label.textContent = 'Finding similar items...';
-
-    list.replaceChildren(
-      el(
-        'p',
-        'Searching for related campus items...',
-        'empty'
-      )
-    );
-
     try {
+
+      // Search locally when offline.
+
+      if (!navigator.onLine) {
+        offlineSearch(query);
+        return;
+      }
+
+      // Online AI semantic search.
+
+      label.textContent =
+        'Finding similar items...';
+
+      list.replaceChildren(
+        el(
+          'p',
+          'Searching for related campus items...',
+          'empty'
+        )
+      );
+
       const type =
         filter === 'lost' || filter === 'found'
           ? filter
@@ -727,8 +792,6 @@ export async function mount(root, ctx) {
           : []
       );
 
-      // Identify the actual matching method.
-
       const mode =
         result.mode === 'semantic'
           ? 'AI semantic matching'
@@ -737,58 +800,27 @@ export async function mount(root, ctx) {
             : 'Keyword fallback';
 
       label.textContent =
-        `${rows.length} matching ${rows.length === 1 ? 'item' : 'items'} · ${mode}`;
+        `${rows.length} matching ` +
+        `${rows.length === 1 ? 'item' : 'items'} · ${mode}`;
 
       draw(rows);
 
     } catch (error) {
+
       if (id !== serial) return;
 
-      // ======================================
-      // LOCAL KEYWORD FALLBACK
-      // ======================================
+      // Use saved items if the API fails.
 
-      const words = query
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(Boolean);
-
-      const rows = filteredItems(items)
-        .map(item => {
-          const text =
-            `${item.title || ''} ` +
-            `${item.description || ''} ` +
-            `${item.category || ''} ` +
-            `${item.location || ''}`;
-
-          const normalized = text.toLowerCase();
-
-          const matches = words.filter(word =>
-            normalized.includes(word)
-          ).length;
-
-          return {
-            ...item,
-            similarity: matches / words.length
-          };
-        })
-        .filter(item => item.similarity > 0)
-        .sort((a, b) => b.similarity - a.similarity)
-        .slice(0, 5);
-
-      label.textContent =
-        `Showing ${rows.length} results · Saved-list keyword search (AI unavailable)`;
-
-      draw(rows);
+      offlineSearch(query);
 
     } finally {
+
       if (id === serial) {
         searchButton.disabled = false;
         updateClearButton();
       }
     }
   }
-
   // ==========================================
   // SEARCH SUBMIT
   // ==========================================
