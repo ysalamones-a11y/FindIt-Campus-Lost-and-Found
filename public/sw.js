@@ -2,13 +2,26 @@
 /* ==========================================
    FINDIT - SERVICE WORKER
    Network-first caching
+   Offline image caching
    Automatic cache cleanup
    Offline support and background sync
 ========================================== */
 
 importScripts('/queue.js');
 
-const CACHE = 'findit-v3';
+// ==========================================
+// CACHE CONFIGURATION
+// ==========================================
+
+const CACHE = 'findit-v4';
+const IMAGE_CACHE = 'findit-images-v1';
+const MAX_IMAGES = 100;
+
+// Allow only this project's Supabase host.
+// Verify this against your actual SUPABASE_URL.
+
+const SUPABASE_HOST =
+    'ielrzlrgvczbduskykft.supabase.co';
 
 const STATIC = [
     '/',
@@ -60,7 +73,8 @@ self.addEventListener('activate', event => {
                 keys
                     .filter(key =>
                         key.startsWith('findit-') &&
-                        key !== CACHE
+                        key !== CACHE &&
+                        key !== IMAGE_CACHE
                     )
                     .map(key => caches.delete(key))
             );
@@ -118,6 +132,193 @@ async function networkFirst(request, fallback = null) {
 }
 
 // ==========================================
+// CHECK PUBLIC SUPABASE IMAGES
+// ==========================================
+
+function isPublicStorageImage(request, url) {
+    return (
+        request.destination === 'image' &&
+        url.protocol === 'https:' &&
+        url.hostname === SUPABASE_HOST &&
+        url.pathname.startsWith(
+            '/storage/v1/object/public/'
+        ) &&
+        !url.searchParams.has('token')
+    );
+}
+
+// ==========================================
+// LIMIT IMAGE CACHE SIZE
+// ==========================================
+
+async function trimImageCache(cache) {
+    const keys = await cache.keys();
+
+    const excess = keys.length - MAX_IMAGES;
+
+    if (excess <= 0) return;
+
+    await Promise.all(
+        keys
+            .slice(0, excess)
+            .map(key => cache.delete(key))
+    );
+}
+
+// ==========================================
+// OFFLINE IMAGE PLACEHOLDER
+// ==========================================
+
+function imagePlaceholder() {
+    const svg = `
+        <svg xmlns="http://www.w3.org/2000/svg"
+             width="400"
+             height="280"
+             viewBox="0 0 400 280">
+
+            <rect width="400"
+                  height="280"
+                  fill="#eef3f0"/>
+
+            <rect x="165"
+                  y="65"
+                  width="70"
+                  height="55"
+                  rx="8"
+                  fill="none"
+                  stroke="#174f43"
+                  stroke-width="3"/>
+
+            <circle cx="185"
+                    cy="82"
+                    r="6"
+                    fill="#174f43"/>
+
+            <path d="M170 112 L190 93 L205 106
+                     L218 92 L230 112"
+                  fill="none"
+                  stroke="#174f43"
+                  stroke-width="3"/>
+
+            <text x="200"
+                  y="155"
+                  text-anchor="middle"
+                  font-family="Arial, sans-serif"
+                  font-size="16"
+                  fill="#174f43">
+                Photo unavailable
+            </text>
+
+            <text x="200"
+                  y="180"
+                  text-anchor="middle"
+                  font-family="Arial, sans-serif"
+                  font-size="12"
+                  fill="#64748b">
+                Connect to the internet to view
+            </text>
+
+        </svg>
+    `;
+
+    return new Response(svg, {
+        status: 200,
+        headers: {
+            'Content-Type': 'image/svg+xml',
+            'Cache-Control': 'no-store'
+        }
+    });
+}
+
+// ==========================================
+// OFFLINE IMAGE CACHE STRATEGY
+// ==========================================
+
+async function imageNetworkFirst(request) {
+    let cache;
+
+    try {
+        cache = await caches.open(IMAGE_CACHE);
+    } catch (error) {
+        console.warn('Image cache unavailable:', error);
+    }
+
+    try {
+        const response = await fetch(request, {
+            cache: 'no-cache'
+        });
+
+        const contentType =
+            response.headers.get('Content-Type') || '';
+
+        const validImage =
+            response.type === 'opaque' ||
+            (
+                response.ok &&
+                contentType.startsWith('image/')
+            );
+
+        if (validImage) {
+            if (cache) {
+                try {
+                    await cache.put(
+                        request,
+                        response.clone()
+                    );
+
+                    await trimImageCache(cache);
+
+                } catch (error) {
+                    console.warn(
+                        'Image caching failed:',
+                        error
+                    );
+                }
+            }
+
+            return response;
+        }
+
+        // Do not keep serving deleted or
+        // inaccessible photos.
+
+        if (
+            response.status === 401 ||
+            response.status === 403 ||
+            response.status === 404 ||
+            response.status === 410
+        ) {
+            if (cache) {
+                await cache.delete(request).catch(() => {});
+            }
+
+            return imagePlaceholder();
+        }
+
+    } catch (error) {
+        // Network unavailable.
+        // Continue to the saved image.
+    }
+
+    if (cache) {
+        try {
+            const cached = await cache.match(request);
+
+            if (cached) {
+                return cached;
+            }
+        } catch (error) {
+            console.warn(
+                'Saved image unavailable:',
+                error
+            );
+        }
+    }
+
+    return imagePlaceholder();
+}
+
+// ==========================================
 // HANDLE NETWORK REQUESTS
 // ==========================================
 
@@ -125,12 +326,27 @@ self.addEventListener('fetch', event => {
     const request = event.request;
     const url = new URL(request.url);
 
-    // Ignore external requests and non-GET requests
+    // Never cache POST, PATCH or DELETE requests.
 
-    if (
-        url.origin !== self.location.origin ||
-        request.method !== 'GET'
-    ) {
+    if (request.method !== 'GET') {
+        return;
+    }
+
+    // ======================================
+    // SUPABASE PUBLIC ITEM PHOTOS
+    // ======================================
+
+    if (isPublicStorageImage(request, url)) {
+        event.respondWith(
+            imageNetworkFirst(request)
+        );
+
+        return;
+    }
+
+    // Ignore other external requests.
+
+    if (url.origin !== self.location.origin) {
         return;
     }
 
@@ -168,7 +384,7 @@ self.addEventListener('fetch', event => {
         return;
     }
 
-    // Do not cache other API requests
+    // Do not cache authentication or other APIs.
 
     if (url.pathname.startsWith('/api/')) {
         return;
