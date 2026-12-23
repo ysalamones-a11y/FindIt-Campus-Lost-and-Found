@@ -13,8 +13,8 @@ importScripts('/queue.js');
 // CACHE CONFIGURATION
 // ==========================================
 
-const CACHE = 'findit-v4';
-const IMAGE_CACHE = 'findit-images-v1';
+const CACHE = 'findit-v5';
+const IMAGE_CACHE = 'findit-images-v2';
 const MAX_IMAGES = 100;
 
 // Allow only this project's Supabase host.
@@ -239,26 +239,56 @@ async function imageNetworkFirst(request) {
 
     try {
         cache = await caches.open(IMAGE_CACHE);
+
     } catch (error) {
-        console.warn('Image cache unavailable:', error);
+        console.warn(
+            '[FindIt] Image cache unavailable:',
+            error
+        );
     }
 
     try {
-        const response = await fetch(request, {
-            cache: 'no-cache'
-        });
+        let response;
+
+        // Try a readable CORS response first.
+
+        try {
+            response = await fetch(request.url, {
+                mode: 'cors',
+                credentials: 'omit',
+                cache: 'reload',
+                redirect: 'error'
+            });
+
+        } catch (error) {
+            console.warn(
+                '[FindIt] CORS image fetch failed:',
+                error
+            );
+
+            // Fall back to the original image request.
+
+            response = await fetch(request, {
+                cache: 'reload',
+                credentials: 'omit'
+            });
+        }
+
+        console.info(
+            '[FindIt] Image response:',
+            response.type,
+            response.status
+        );
 
         const contentType =
             response.headers.get('Content-Type') || '';
 
-        const validImage =
-            response.type === 'opaque' ||
-            (
-                response.ok &&
-                contentType.startsWith('image/')
-            );
+        // Cache only verified successful image responses.
 
-        if (validImage) {
+        if (
+            response.ok &&
+            contentType.startsWith('image/')
+        ) {
             if (cache) {
                 try {
                     await cache.put(
@@ -268,9 +298,14 @@ async function imageNetworkFirst(request) {
 
                     await trimImageCache(cache);
 
+                    console.info(
+                        '[FindIt] Image cached:',
+                        request.url
+                    );
+
                 } catch (error) {
                     console.warn(
-                        'Image caching failed:',
+                        '[FindIt] Image caching failed:',
                         error
                     );
                 }
@@ -279,14 +314,21 @@ async function imageNetworkFirst(request) {
             return response;
         }
 
-        // Do not keep serving deleted or
-        // inaccessible photos.
+        // An opaque response cannot be checked for HTTP errors.
+        // Display it online, but do not persist unverified content.
+
+        if (response.type === 'opaque') {
+            console.warn(
+                '[FindIt] Opaque image displayed without caching'
+            );
+
+            return response;
+        }
+
+        // Do not keep serving deleted or inaccessible photos.
 
         if (
-            response.status === 401 ||
-            response.status === 403 ||
-            response.status === 404 ||
-            response.status === 410
+            [401, 403, 404, 410].includes(response.status)
         ) {
             if (cache) {
                 await cache.delete(request).catch(() => {});
@@ -296,24 +338,37 @@ async function imageNetworkFirst(request) {
         }
 
     } catch (error) {
-        // Network unavailable.
-        // Continue to the saved image.
+        console.warn(
+            '[FindIt] Image network unavailable:',
+            error
+        );
     }
+
+    // Network unavailable.
+    // Attempt to retrieve the previously cached image.
 
     if (cache) {
         try {
             const cached = await cache.match(request);
 
             if (cached) {
+                console.info(
+                    '[FindIt] Offline image cache hit:',
+                    request.url
+                );
+
                 return cached;
             }
+
         } catch (error) {
             console.warn(
-                'Saved image unavailable:',
+                '[FindIt] Saved image unavailable:',
                 error
             );
         }
     }
+
+    // No saved image exists.
 
     return imagePlaceholder();
 }
