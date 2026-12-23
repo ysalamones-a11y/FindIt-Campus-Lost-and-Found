@@ -274,12 +274,7 @@ function auth(path, method = 'GET', data, token) {
 // SUPABASE STORAGE
 // ==========================================
 
-async function uploadItemImage(
-    base64,
-    mimeType,
-    ownerId,
-    itemId
-) {
+function prepareItemImage(base64, mimeType) {
     const allowed = {
         'image/jpeg': 'jpg',
         'image/png': 'png',
@@ -322,13 +317,6 @@ async function uploadItemImage(
         );
     }
 
-    if (
-        !process.env.SUPABASE_URL ||
-        !process.env.SUPABASE_SERVICE_ROLE_KEY
-    ) {
-        throw fail(503, 'Image storage is not configured.');
-    }
-
     // Check actual file signature.
     const signatures = {
         'image/jpeg': buffer.subarray(0, 3).equals(
@@ -349,63 +337,36 @@ async function uploadItemImage(
         throw fail(400, 'Image content does not match its file type.');
     }
 
-    const path =
-        `${ownerId}/${itemId}.${allowed[mimeType]}`;
-
-    const response = await fetch(
-        `${process.env.SUPABASE_URL}/storage/v1/object/item-images/${path}`,
-        {
-            method: 'POST',
-            headers: {
-                apikey: process.env.SUPABASE_SERVICE_ROLE_KEY,
-                Authorization:
-                    `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
-                'Content-Type': mimeType,
-                'x-upsert': 'false'
-            },
-            body: buffer,
-            signal: AbortSignal.timeout(15000)
-        }
-    );
-
-    if (!response.ok) {
-        console.error(
-            'Image upload failed:',
-            response.status,
-            await response.text()
-        );
-
-        throw fail(502, 'Unable to upload item image.');
-    }
-
-    return {
-        path,
-        url:
-            `${process.env.SUPABASE_URL}/storage/v1/object/public/item-images/${path}`
-    };
+    return { buffer, mimeType, extension: allowed[mimeType] };
 }
 
-// Delete an uploaded image if item creation fails.
-async function deleteItemImage(path) {
-    if (!path) return;
-
-    try {
-        await fetch(
-            `${process.env.SUPABASE_URL}/storage/v1/object/item-images`,
-            {
-                method: 'DELETE',
-                headers: {
-                    apikey: process.env.SUPABASE_SERVICE_ROLE_KEY,
-                    Authorization:
-                        `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ prefixes: [path] })
-            }
-        );
-    } catch (error) {
-        console.error('Image cleanup failed:', error.message);
+async function uploadItemImage(image, ownerId, itemId) {
+    const { buffer, mimeType, extension } = image;
+    const hash = createHash('sha256').update(buffer).digest('hex');
+    const path = `${ownerId}/${itemId}-${hash}.${extension}`;
+    const objectUrl = `${process.env.SUPABASE_URL}/storage/v1/object/item-images/${path}`;
+    const url = `${process.env.SUPABASE_URL}/storage/v1/object/public/item-images/${path}`;
+    const headers = {
+        apikey: process.env.SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`
+    };
+    const response = await fetch(objectUrl, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': mimeType, 'x-upsert': 'false' },
+        body: buffer,
+        signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) {
+        // A previous attempt may already have stored the same bytes.
+        const existing = await fetch(url, {
+            cache: 'no-store',
+            signal: AbortSignal.timeout(15000)
+        });
+        if (!existing.ok || !Buffer.from(await existing.arrayBuffer()).equals(buffer)) {
+            throw fail(502, 'Unable to upload item image.');
+        }
     }
+    return { path, url };
 }
 
 // ==========================================
@@ -987,64 +948,45 @@ if (
                 result = demoInsert(item);
 
             } else {
-                if (item.image_base64) {
-                    uploaded = await uploadItemImage(
-                        item.image_base64,
-                        item.image_type,
-                        u.id,
-                        item.id
-                    );
-                }
-
-                try {
-                    result = await db(
-                        'rpc/create_item',
-                        {
-                            method: 'POST',
-                            data: {
-                                p_id: item.id,
-                                p_owner: item.owner_id,
-                                p_type: item.type,
-                                p_title: item.title,
-                                p_category: item.category,
-                                p_location: item.location,
-                                p_description: item.description,
-                                p_contact: item.contact
-                            }
-                        }
-                    );
-
+                // Validate before consuming a posting slot.
+                const image = item.image_base64
+                    ? prepareItemImage(item.image_base64, item.image_type)
+                    : null;
+                result = await db('rpc/create_item', {
+                    method: 'POST',
+                    data: {
+                        p_id: item.id,
+                        p_owner: item.owner_id,
+                        p_type: item.type,
+                        p_title: item.title,
+                        p_category: item.category,
+                        p_location: item.location,
+                        p_description: item.description,
+                        p_contact: item.contact
+                    }
+                });
+                if (['created', 'duplicate'].includes(result)) {
+                    const filter = `items?id=eq.${item.id}&owner_id=eq.${u.id}`;
+                    const records = await db(`${filter}&select=id,image_url`);
+                    const record = records[0];
+                    if (!record) throw fail(409, 'Post no longer exists.');
+                    if (image && !record.image_url) {
+                        uploaded = await uploadItemImage(image, u.id, item.id);
+                        await db(`${filter}&image_url=is.null`, {
+                            method: 'PATCH',
+                            data: { image_url: uploaded.url }
+                        });
+                    }
                     if (result === 'created') {
-                        const updates = {
-                            status: 'active'
-                        };
-
-                        if (uploaded) {
-                            updates.image_url = uploaded.url;
-                        }
-
-                        const vector = await generateEmbedding(
-                            embeddingText(item)
-                        );
-
+                        const vector = await generateEmbedding(embeddingText(item));
                         if (vector) {
-                            updates.embedding = vector;
+                            await db(filter, { method: 'PATCH', data: { embedding: vector } });
                         }
-
-                        await db(
-                            `items?id=eq.${item.id}&owner_id=eq.${u.id}`,
-                            {
-                                method: 'PATCH',
-                                data: updates
-                            }
-                        );
                     }
-                } catch (error) {
-                    if (uploaded) {
-                        await deleteItemImage(uploaded.path);
-                    }
-
-                    throw error;
+                    const saved = await db(`${filter}&select=id,image_url`);
+                    if (!saved.length) throw fail(409, 'Post no longer exists.');
+                    if (image && !saved[0].image_url) throw fail(502, 'Photo not saved. Retry later.');
+                    item.image_url = saved[0].image_url;
                 }
             }
 
@@ -1074,7 +1016,7 @@ if (
                 {
                     id: item.id,
                     status: result,
-                    image_url: uploaded?.url || item.image_url || null
+                    image_url: item.image_url || null
                 }
             );
         }

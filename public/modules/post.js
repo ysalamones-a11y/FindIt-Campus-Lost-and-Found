@@ -1,4 +1,3 @@
-
 import { api } from '../api.js';
 
 // ==================================================
@@ -272,9 +271,8 @@ export async function mount(root, ctx) {
           </button>
 
           <span class="muted">
-            Text-only offline posts will be queued
-            on this device. Photo uploads require
-            an internet connection.
+            Offline reports, including photos, will be saved
+            on this device and synced when the connection returns.
           </span>
 
           <p
@@ -465,7 +463,7 @@ export async function mount(root, ctx) {
         `${file.name} — ${formatFileSize(file.size)}`;
 
       uploadStatus.textContent =
-        'Image ready to upload.';
+        'Image ready to publish or save offline.';
 
     } catch (error) {
       if (currentSelection !== imageSelection) {
@@ -633,113 +631,44 @@ export async function mount(root, ctx) {
 
     setSubmitting(true);
 
-    try {
-      // ==================================================
-      // OFFLINE HANDLING
-      // ==================================================
-
-      if (!navigator.onLine) {
-        if (hasImage) {
-          ctx.notice(
-            'Photo uploads require an internet connection. Reconnect and try again.',
-            true
-          );
-
-          return;
-        }
-
+    async function saveOffline() {
+      uploadStatus.textContent = 'Saving report on this device...';
+      try {
         await ctx.enqueue(item);
-
-        resetForm();
-
-        ctx.notice(
-          'Saved on this device. It will sync when the connection is available.'
-        );
-
+      } catch (error) {
+        ctx.notice(error.message || 'Unable to save the offline post.', true);
         return;
       }
+      resetForm();
+      ctx.notice('Saved on this device. It will sync when the connection is available.');
+    }
 
-      // ==================================================
-      // PUBLISH ITEM
-      // ==================================================
+    try {
+      if (!navigator.onLine) {
+        await saveOffline();
+        return;
+      }
 
       uploadStatus.textContent = hasImage
         ? 'Uploading image and publishing item...'
         : 'Publishing item...';
 
-      await api('items', {
-        method: 'POST',
-        data: item
-      });
-
-      // ==================================================
-      // SUCCESS
-      // ==================================================
-
-      resetForm();
-
-      ctx.notice(
-        'Item published successfully.'
-      );
-
-      location.hash = 'browse';
-
-    } catch (error) {
-      console.error(
-        'FindIt item submission failed:',
-        error
-      );
-
-      // ==================================================
-      // IMAGE UPLOAD ERROR
-      // ==================================================
-
-      if (hasImage) {
-        ctx.notice(
-          error.message ||
-          'Unable to upload the image. Please try again.',
-          true
-        );
-
-        uploadStatus.textContent =
-          'Publishing failed. Your form has been preserved.';
-
+      try {
+        await api('items', { method: 'POST', data: item });
+      } catch (error) {
+        console.error('FindIt item submission failed:', error);
+        // api.js wraps fetch failures with status 0.
+        if (error.status === 0) {
+          await saveOffline();
+        } else {
+          ctx.notice(error.message || 'Unable to publish the item. Please try again.', true);
+        }
         return;
       }
 
-      // ==================================================
-      // QUEUE TEXT-ONLY POSTS ON NETWORK FAILURE
-      // ==================================================
-
-      const networkFailure =
-        !error.status &&
-        error instanceof TypeError;
-
-      if (networkFailure) {
-        try {
-          await ctx.enqueue(item);
-
-          resetForm();
-
-          ctx.notice(
-            'Saved on this device. It will sync when the connection is available.'
-          );
-
-        } catch (queueError) {
-          ctx.notice(
-            queueError.message ||
-            'Unable to save the offline post.',
-            true
-          );
-        }
-
-      } else {
-        ctx.notice(
-          error.message ||
-          'Unable to publish the item. Please try again.',
-          true
-        );
-      }
+      resetForm();
+      ctx.notice('Item published successfully.');
+      location.hash = 'browse';
 
     } finally {
       setSubmitting(false);

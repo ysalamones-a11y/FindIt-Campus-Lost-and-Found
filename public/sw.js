@@ -13,7 +13,7 @@ importScripts('/queue.js');
 // CACHE CONFIGURATION
 // ==========================================
 
-const CACHE = 'findit-v5';
+const CACHE = 'findit-v6';
 const IMAGE_CACHE = 'findit-images-v2';
 const MAX_IMAGES = 100;
 
